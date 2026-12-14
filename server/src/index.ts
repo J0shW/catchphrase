@@ -29,17 +29,58 @@ database.words.forEach((phrase) => {
 console.log('categories', categories);
 const default_filters = categories.map((category) => {return {name: category, active: category !== 'Winter Holiday'}});
 
+// Everything a client sends is untrusted. A handler that throws on bad input would be an
+// uncaught exception and take the whole server (every room) down, so inputs are checked
+// here and each handler is wrapped in safe().
+const MAX_NAME_LENGTH = 30;
+const isRoomCode = (value: unknown): value is string => typeof value === "string" && /^[A-Z0-9]{4}$/.test(value);
+const cleanName = (value: unknown): string | null => {
+  if (typeof value !== "string") return null;
+  const name = value.trim().slice(0, MAX_NAME_LENGTH);
+  return name ? name : null;
+};
+const cleanFilters = (value: unknown): Category[] | null => {
+  if (!Array.isArray(value)) return null;
+  const active = new Set(
+    value.filter((f) => f && typeof f.name === "string" && f.active === true).map((f) => f.name as string),
+  );
+  return categories.map((name) => ({ name, active: active.has(name) }));
+};
+const cleanTimerLength = (value: unknown): number | null =>
+  typeof value === "number" && Number.isInteger(value) && value >= 5 && value <= 3600 ? value : null;
+
 io.on("connection", (socket) => {
   console.log(`User Connected: ${socket.id}`);
 
-  socket.on("create_room", (name) => {
-    const roomCode = makeCode(4);
+  const safe = <A extends unknown[]>(event: string, handler: (...args: A) => void) =>
+    (...args: A) => {
+      try {
+        handler(...args);
+      } catch (error) {
+        console.error(`Handler for ${event} failed`, error);
+      }
+    };
+  const isInRoom = (room: Room) => [...room.teamOne, ...room.teamTwo].some((player) => player.id === socket.id);
+  // Only players in a room can change it.
+  const memberRoom = (roomCode: unknown) => {
+    if (!isRoomCode(roomCode)) return undefined;
+    const room = roomList.find((room) => room.code === roomCode);
+    return room && isInRoom(room) ? room : undefined;
+  };
+
+  socket.on("create_room", safe("create_room", (rawName: unknown) => {
+    const name = cleanName(rawName);
+    if (!name) return;
+    let roomCode = makeCode(4);
+    while (roomList.some((room) => room.code === roomCode)) roomCode = makeCode(4);
     console.log(`${name} created room ${roomCode}`);
     handleJoinRoom(name, roomCode);
-  });
+  }));
 
-  socket.on("join_room", ({name, roomCode}, callbackFn) => {
-    name = name.trim();
+  socket.on("join_room", safe("join_room", (payload: { name?: unknown; roomCode?: unknown } | undefined, callbackFn?: unknown) => {
+    const name = cleanName(payload?.name);
+    const roomCode = payload?.roomCode;
+    if (!name || !isRoomCode(roomCode)) return;
     console.log(`${name} joined room ${roomCode}`);
     const room = roomList.find((room) => room.code === roomCode);
     if (room) {
@@ -47,66 +88,73 @@ io.on("connection", (socket) => {
       const names = players.map((player) => player.name.toLowerCase());
       console.log('roomNames', names);
       if (names.includes(name.toLowerCase())) {
-        return callbackFn("duplicate");
+        if (typeof callbackFn === "function") callbackFn("duplicate");
+        return;
       }
     }
 
     handleJoinRoom(name, roomCode);
-  });
+  }));
 
-  socket.on("leave_room", ({roomCode, id}) => {
+  // Players can leave, or remove another player from their own room.
+  socket.on("leave_room", safe("leave_room", (payload: { roomCode?: unknown; id?: unknown } | undefined) => {
+    const roomCode = payload?.roomCode;
+    const id = payload?.id;
     const roomIndex = roomList.findIndex((room) => room.code === roomCode);
     console.log('roomIndex', roomIndex, id);
-    if (roomIndex >= 0) {
-      const socketId = id ?? socket.id;
+    if (roomIndex >= 0 && isInRoom(roomList[roomIndex])) {
+      const socketId = typeof id === "string" ? id : socket.id;
       console.log('remove socket.id', socketId);
       removeUserFromRoom(roomIndex, socketId);
       io.to(socketId).emit('room_left');
     }
-  });
+  }));
 
-  socket.on("leave_room_helper", (roomCode) => {
-    socket.leave(roomCode);
-  });
+  socket.on("leave_room_helper", safe("leave_room_helper", (roomCode: unknown) => {
+    if (isRoomCode(roomCode)) socket.leave(roomCode);
+  }));
 
-  socket.on("disconnect", (reason) => {
+  socket.on("disconnect", safe("disconnect", (reason: string) => {
     console.log('disconnect: ', reason);
-    for (let i=0; i < roomList.length; i++) {
+    // Backwards, since removing a player can remove an emptied room from the list.
+    for (let i = roomList.length - 1; i >= 0; i--) {
       removeUserFromRoom(i, socket.id);
     }
-  });
+  }));
 
-  socket.on("set_filters", ({roomCode, filters}) => {
-    let room = roomList.find((room) => room.code === roomCode);
-    if (room) {
+  socket.on("set_filters", safe("set_filters", (payload: { roomCode?: unknown; filters?: unknown } | undefined) => {
+    const room = memberRoom(payload?.roomCode);
+    const filters = cleanFilters(payload?.filters);
+    if (room && filters) {
       room.filters = filters;
-      io.to(roomCode).emit('room_updated', room);
+      io.to(room.code).emit('room_updated', room);
     }
-  });
+  }));
 
-  socket.on("set_timer_length", ({roomCode, timerLength}) => {
-    let room = roomList.find((room) => room.code === roomCode);
-    if (room) {
+  socket.on("set_timer_length", safe("set_timer_length", (payload: { roomCode?: unknown; timerLength?: unknown } | undefined) => {
+    const room = memberRoom(payload?.roomCode);
+    const timerLength = cleanTimerLength(payload?.timerLength);
+    if (room && timerLength !== null) {
       room.timerLength = timerLength;
       room.baffledTimer = getBaffledTimer(timerLength);
-      io.to(roomCode).emit('room_updated', room);
+      io.to(room.code).emit('room_updated', room);
       // socket.emit('notification', 'Timer length updated.');
     }
-  });
+  }));
 
-  socket.on("start_timer", (roomCode) => {
-    let room = roomList.find((room) => room.code === roomCode);
+  socket.on("start_timer", safe("start_timer", (roomCode: unknown) => {
+    const room = memberRoom(roomCode);
     if (room) {
       room.previousWords.push(room.turn.phrase.word);
       room.turn.phrase = newWord(room.filters, room.previousWords);
       room.timerDate = Date.now();
       console.log('timer started', room);
-      io.to(roomCode).emit('room_updated', room);
+      io.to(room.code).emit('room_updated', room);
     }
-  });
+  }));
 
-  socket.on("end_timer", (roomCode) => {
-    let room = roomList.find((room) => room.code === roomCode);
+  socket.on("end_timer", safe("end_timer", (roomCode: unknown) => {
+    const room = memberRoom(roomCode);
     if (room) {
       if (room.turn.team === 1) {
         room.teamTwoScore = room.teamTwoScore + 1;
@@ -118,23 +166,24 @@ io.on("connection", (socket) => {
 
       room.timerDate = undefined;
       console.log('timer ended', room);
-      io.to(roomCode).emit('room_updated', room);
+      io.to(room.code).emit('room_updated', room);
     }
-  });
+  }));
 
-  socket.on("skip", (roomCode) => {
-    let room = roomList.find((room) => room.code === roomCode);
+  socket.on("skip", safe("skip", (roomCode: unknown) => {
+    const room = memberRoom(roomCode);
     if (room) {
       room.turn.phrase = newWord(room.filters, room.previousWords);
-      io.to(roomCode).emit('room_updated', room);
+      io.to(room.code).emit('room_updated', room);
     }
-  });
+  }));
 
-  socket.on("next_turn", (roomCode) => {
-    let room = roomList.find((room) => room.code === roomCode);
+  socket.on("next_turn", safe("next_turn", (roomCode: unknown) => {
+    const room = memberRoom(roomCode);
+    if (!room) return;
     changeTurn(room);
-    io.to(roomCode).emit('room_updated', room);
-  });
+    io.to(room.code).emit('room_updated', room);
+  }));
 
   const changeTurn = (room?: Room) => {
     if (room && room.teamOne.length > 0 && room.teamTwo.length > 0) {
@@ -242,7 +291,9 @@ function newWord(filters: Category[], previousWords: string[]) {
   const filteredCategories = filters.filter((filter) => filter.active);
   const validCategories = filteredCategories.map((category) => category.name);
 
-  const phrases = database.words.filter((phrase) => validCategories.includes(phrase.category));
+  const matching = database.words.filter((phrase) => validCategories.includes(phrase.category));
+  // With every category turned off there'd be no word at all; use the whole list.
+  const phrases = matching.length > 0 ? matching : database.words;
   const count = phrases.length;
 
   let wordIndex;
